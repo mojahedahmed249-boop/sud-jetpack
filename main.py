@@ -16,11 +16,10 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 GITHUB_API = "https://api.github.com"
 MAX_READ_BYTES = 2 * 1024 * 1024
 
-# 🔐 التوكن يُقرأ من Environment Variable (Render)
 def load_token() -> str:
     t = (os.environ.get("GITHUB_TOKEN") or "").strip()
     if t:
@@ -415,7 +414,7 @@ def hint_for_status(code: int, message: str) -> str:
         return "التوكن غير صالح"
     if code == 403:
         if "scope" in low or "permission" in low:
-            return "الصلاحيات ناقصة - أضف repo"
+            return "الصلاحيات ناقصة"
         return "ممنوع"
     if code == 404:
         return "غير موجود"
@@ -427,7 +426,7 @@ def hint_for_status(code: int, message: str) -> str:
 def require_token() -> str:
     token = load_token()
     if not token:
-        raise fail(400, "GitHub token not configured", "أضف GITHUB_TOKEN في Environment Variables على Render")
+        raise fail(400, "GitHub token not configured", "أضف GITHUB_TOKEN في Environment Variables")
     return token
 
 
@@ -435,7 +434,7 @@ async def github_get(path: str, token: str):
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "SudIDE/3.2",
+        "User-Agent": "SudIDE/3.3",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     try:
