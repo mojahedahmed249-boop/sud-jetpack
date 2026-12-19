@@ -8,17 +8,19 @@ import shlex
 import shutil
 import signal
 import socket
+import subprocess
 from pathlib import Path
 from typing import Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 GITHUB_API = "https://api.github.com"
 MAX_READ_BYTES = 2 * 1024 * 1024
+FLUTTER_PORT = 8080
 
 def load_token() -> str:
     t = (os.environ.get("GITHUB_TOKEN") or "").strip()
@@ -35,6 +37,9 @@ WORKSPACE = Path(
 WORKSPACE.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="SUD IDE", version=VERSION)
+
+_flutter_proc: Optional[subprocess.Popen] = None
+_flutter_project: Optional[str] = None
 
 
 def is_allowed_host(host: str) -> bool:
@@ -124,6 +129,11 @@ class RunBody(BaseModel):
     timeout: int = 300
 
 
+class FlutterStartBody(BaseModel):
+    path: str = ""
+    port: int = FLUTTER_PORT
+
+
 @app.get("/")
 async def root():
     return {"service": "SUD IDE", "version": VERSION, "status": "ok"}
@@ -138,6 +148,8 @@ async def status():
         "token": bool(load_token()),
         "workspace": str(WORKSPACE),
         "host": socket.gethostname(),
+        "flutter_running": _flutter_proc is not None and _flutter_proc.poll() is None,
+        "flutter_project": _flutter_project,
     }
 
 
@@ -262,6 +274,154 @@ async def run_command(body: RunBody):
         }
     except FileNotFoundError:
         raise fail(500, "bash not found", "bash غير مثبت")
+
+
+@app.post("/flutter/start")
+async def flutter_start(body: FlutterStartBody):
+    global _flutter_proc, _flutter_project
+
+    if _flutter_proc is not None and _flutter_proc.poll() is None:
+        return {
+            "ok": True,
+            "already_running": True,
+            "pid": _flutter_proc.pid,
+            "project": _flutter_project,
+            "port": FLUTTER_PORT,
+            "url": "/flutter/",
+        }
+
+    proj = safe_path(body.path)
+    if not (proj / "pubspec.yaml").exists():
+        raise fail(400, "Not a Flutter project", "اختَر مجلد يحتوي pubspec.yaml")
+
+    cmd = [
+        "flutter", "run",
+        "-d", "web-server",
+        "--web-hostname", "0.0.0.0",
+        "--web-port", str(body.port),
+    ]
+    _flutter_proc = subprocess.Popen(
+        cmd,
+        cwd=str(proj),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    _flutter_project = rel_of(proj)
+
+    for _ in range(30):
+        await asyncio.sleep(1)
+        if _flutter_proc.poll() is not None:
+            raise fail(500, "Flutter exited early", "افتح الطرفية وشوف الخطأ")
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                r = await client.get(f"http://127.0.0.1:{body.port}/")
+                if r.status_code < 500:
+                    return {
+                        "ok": True,
+                        "pid": _flutter_proc.pid,
+                        "project": _flutter_project,
+                        "port": body.port,
+                        "url": "/flutter/",
+                    }
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "warning": "Flutter started but server not ready yet - wait a few seconds",
+        "pid": _flutter_proc.pid,
+        "project": _flutter_project,
+        "port": body.port,
+        "url": "/flutter/",
+    }
+
+
+@app.post("/flutter/stop")
+async def flutter_stop():
+    global _flutter_proc, _flutter_project
+    if _flutter_proc is None or _flutter_proc.poll() is not None:
+        return {"ok": True, "already_stopped": True}
+    try:
+        os.killpg(os.getpgid(_flutter_proc.pid), signal.SIGTERM)
+    except Exception:
+        try:
+            _flutter_proc.terminate()
+        except Exception:
+            pass
+    try:
+        _flutter_proc.wait(timeout=5)
+    except Exception:
+        try:
+            os.killpg(os.getpgid(_flutter_proc.pid), signal.SIGKILL)
+        except Exception:
+            pass
+    _flutter_proc = None
+    _flutter_project = None
+    return {"ok": True, "stopped": True}
+
+
+@app.get("/flutter/status")
+async def flutter_status():
+    running = _flutter_proc is not None and _flutter_proc.poll() is None
+    return {
+        "running": running,
+        "pid": _flutter_proc.pid if running else None,
+        "project": _flutter_project,
+        "port": FLUTTER_PORT,
+        "url": "/flutter/",
+    }
+
+
+@app.api_route(
+    "/flutter/{path:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+)
+async def flutter_proxy(request: Request, path: str = ""):
+    target = f"http://127.0.0.1:{FLUTTER_PORT}/{path}"
+    if request.url.query:
+        target += f"?{request.url.query}"
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            body = await request.body()
+            headers = {
+                k: v for k, v in request.headers.items()
+                if k.lower() not in ("host", "content-length", "connection")
+            }
+            r = await client.request(
+                method=request.method,
+                url=target,
+                headers=headers,
+                content=body,
+            )
+            safe_headers = {
+                k: v for k, v in r.headers.items()
+                if k.lower() not in (
+                    "content-encoding", "transfer-encoding", "connection",
+                    "content-length", "content-security-policy",
+                )
+            }
+            return Response(
+                content=r.content,
+                status_code=r.status_code,
+                headers=safe_headers,
+                media_type=r.headers.get("content-type"),
+            )
+    except httpx.ConnectError:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "Flutter مش شغال. POST /flutter/start أولاً.",
+                "hint": "استخدم /flutter/start مع path المشروع",
+            },
+        )
+    except httpx.HTTPError as e:
+        return JSONResponse(
+            status_code=502,
+            content={"detail": f"Proxy error: {e}"},
+        )
 
 
 ANSI_RE = re.compile(
@@ -434,7 +594,7 @@ async def github_get(path: str, token: str):
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "SudIDE/3.3",
+        "User-Agent": "SudIDE/3.4",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     try:
