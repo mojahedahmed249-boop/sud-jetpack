@@ -18,5 +18,8 @@ COPY main.py .
 ENV SUDIDE_WORKSPACE=/app/workspace
 RUN mkdir -p /app/workspace
 
+ENV PORT=8000
 EXPOSE 8000
-CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+
+# ✅ استخدام python -m لضمان إيجاد uvicorn
+CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
