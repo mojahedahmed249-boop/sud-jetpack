@@ -4,4 +4,4 @@ app = FastAPI(title = "WEP")
 @app.get("/") 
 def home():
     return{"message":"BACKEND"} 
-uvicorn.run(app, host="0.0.0.0", port=80)
+uvicorn.run(app, host="0.0.0.0", port=8080)
