@@ -1,2 +1,2 @@
 import uvicorn
-from fastapi import Fast
+from fastapi import FastAPI
